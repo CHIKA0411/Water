@@ -1,152 +1,85 @@
-from typing import Dict, Optional
+# src/app/main.py
+from typing import Dict
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel
 import joblib
+import pandas as pd
 import numpy as np
 import os
-import pandas as pd
 
-# -------------------------------------------------------------------
+# -----------------------------
 # Config
-# -------------------------------------------------------------------
+# -----------------------------
 MODEL_PATH = os.environ.get("MODEL_PATH", "models/model.pkl")
+features = [
+    "ph", "Hardness", "Solids", "Chloramines",
+    "Sulfate", "Conductivity", "Organic_carbon",
+    "Trihalomethanes", "Turbidity"
+]
 
-# -------------------------------------------------------------------
-# Schemas
-# -------------------------------------------------------------------
+# -----------------------------
+# Input/Output Schemas
+# -----------------------------
 class SampleInput(BaseModel):
-    ph: float = Field(..., description="pH value of water sample")
-    Hardness: float = Field(..., description="Water hardness (mg/L)")
-    Solids: float = Field(..., description="Total dissolved solids (ppm)")
-    Chloramines: float = Field(..., description="Chloramine concentration (ppm)")
-    Sulfate: float = Field(..., description="Sulfate concentration (mg/L)")
-    Conductivity: float = Field(..., description="Electrical conductivity (μS/cm)")
-    Organic_carbon: float = Field(..., description="Organic carbon (ppm)")
-    Trihalomethanes: float = Field(..., description="Trihalomethanes (μg/L)")
-    Turbidity: float = Field(..., description="Turbidity (NTU)")
-
-    model_config = ConfigDict(
-        json_schema_extra={
-            "examples": [
-                {
-                    "ph": 7.1,
-                    "Hardness": 204.0,
-                    "Solids": 20000.0,
-                    "Chloramines": 9.2,
-                    "Sulfate": 330.0,
-                    "Conductivity": 460.0,
-                    "Organic_carbon": 12.5,
-                    "Trihalomethanes": 60.0,
-                    "Turbidity": 3.0,
-                }
-            ]
-        }
-    )
+    ph: float | None = None
+    Hardness: float | None = None
+    Solids: float | None = None
+    Chloramines: float | None = None
+    Sulfate: float | None = None
+    Conductivity: float | None = None
+    Organic_carbon: float | None = None
+    Trihalomethanes: float | None = None
+    Turbidity: float | None = None
 
 class PredictionResponse(BaseModel):
-    predicted_class: int = Field(..., description="Predicted class label")
-    probabilities: Dict[str, float] = Field(
-        ..., description="Per-class probabilities keyed by class label (as string)"
-    )
+    predicted_class: int
+    probabilities: Dict[str, float]
 
-# -------------------------------------------------------------------
+# -----------------------------
 # App
-# -------------------------------------------------------------------
+# -----------------------------
 app = FastAPI(
     title="Waterborne Disease Risk Predictor",
     version="0.1.0",
-    description="Predict risk class from water quality features. POST /predict with JSON.",
+    description="Predict risk class from water quality features."
 )
 
-# -------------------------------------------------------------------
-# Load model bundle
-# Supports either:
-# 1) sklearn Pipeline with predict_proba and classes_
-# 2) dict with keys {'model', 'scaler'}
-# -------------------------------------------------------------------
-model_bundle = joblib.load(MODEL_PATH)
-pipeline = None
-model = None
-scaler = None
+# Load pipeline
+try:
+    pipeline = joblib.load(MODEL_PATH)
+except Exception as e:
+    raise RuntimeError(f"Failed to load model: {e}")
 
-if hasattr(model_bundle, "predict_proba"):
-    pipeline = model_bundle
-else:
-    try:
-        model = model_bundle["model"]
-        scaler = model_bundle["scaler"]
-    except Exception as e:
-        raise RuntimeError(
-            f"Unsupported model bundle at {MODEL_PATH}. Expect a Pipeline or a dict with keys 'model' and 'scaler'. Error: {e}"
-        )
-
-# Define features in training order
-features = [
-    "ph",
-    "Hardness",
-    "Solids",
-    "Chloramines",
-    "Sulfate",
-    "Conductivity",
-    "Organic_carbon",
-    "Trihalomethanes",
-    "Turbidity",
-]
-
-# -------------------------------------------------------------------
+# -----------------------------
 # Routes
-# -------------------------------------------------------------------
+# -----------------------------
 @app.get("/")
 def read_root():
-    return {"message": "Waterborne disease risk predictor. POST /predict with JSON."}
+    return {"message": "POST /predict with JSON containing water quality features."}
 
-@app.post(
-    "/predict",
-    response_model=PredictionResponse,
-    responses={
-        200: {
-            "description": "Prediction with class and probabilities",
-            "content": {
-                "application/json": {
-                    "example": {
-                        "predicted_class": 1,
-                        "probabilities": {"0": 0.12, "1": 0.78, "2": 0.10},
-                    }
-                }
-            },
-        },
-        422: {"description": "Validation error - missing or invalid inputs"},
-        500: {"description": "Internal server error - inference failure"},
-    },
-)
+@app.post("/predict", response_model=PredictionResponse)
 def predict(sample: SampleInput):
     try:
-        # Preserve training order and types
-        row = [getattr(sample, f) for f in features]
-        input_df = pd.DataFrame([row], columns=features).astype(float)
+        # Convert input to dict
+        sample_dict = sample.dict()
+        
+        # Fill missing values with default or zero (you can replace with realistic means)
+        for f in features:
+            if sample_dict[f] is None:
+                sample_dict[f] = 0.0  # you can also use trained feature means
 
-        # Early guard for NaNs
-        if input_df.isna().any().any():
-            raise HTTPException(status_code=422, detail="Missing or null feature values")
+        # Create dataframe for model
+        input_df = pd.DataFrame([sample_dict])[features].astype(float)
 
-        # Inference
-        if pipeline is not None:
-            proba = pipeline.predict_proba(input_df)[0]
-            classes = pipeline.classes_.tolist()
-        else:
-            X_t = scaler.transform(input_df)
-            proba = model.predict_proba(X_t)[0]
-            classes = model.classes_.tolist()
-
-        # Compose response
+        # Predict
+        proba = pipeline.predict_proba(input_df)[0]
+        classes = pipeline.classes_.tolist()
         top_idx = int(np.argmax(proba))
+
         return {
             "predicted_class": int(classes[top_idx]),
-            "probabilities": {str(c): float(p) for c, p in zip(classes, proba)},
+            "probabilities": {str(c): float(p) for c, p in zip(classes, proba)}
         }
 
-    except HTTPException:
-        raise
     except Exception as e:
-        # Surface common sklearn/pandas/type errors clearly
         raise HTTPException(status_code=500, detail=f"Inference error: {str(e)}")
